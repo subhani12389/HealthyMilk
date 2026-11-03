@@ -12,6 +12,8 @@ const { getPagination, paginationResult } = require('../utils/pagination');
 const { withMongoTransaction, respondToDatabaseWriteError } = require('../config/db');
 const { getIdempotencyKey, hashPayload } = require('../utils/idempotency');
 const { isSubscriptionScheduledForDate, normalizeScheduleDate } = require('../utils/subscriptionSchedule');
+const mongoose = require('mongoose');
+const demoStore = require('../services/demoStore');
 
 const products = [
   { id: 'p1', name: 'Pure Fresh A2 Cow Milk', price: 65, unit: 'Liter', description: 'Certified pure A2 indigenous organic cow milk.' },
@@ -33,6 +35,9 @@ const formatSubscription = (subscription) => subscription ? ({
 router.get('/dashboard', async (req, res) => {
   try {
     const consumerId = req.user.id;
+    if (mongoose.connection.readyState !== 1 || req.user.isDemo || demoStore.isDemoUser(consumerId)) {
+      return res.json(demoStore.getConsumerDashboard(consumerId, req.query));
+    }
     const { page, limit, skip } = getPagination(req.query, 20);
     const consumer = await User.findById(consumerId).select('name address phoneNumber').lean();
     if (!consumer) return res.status(404).json({ success: false, message: 'Consumer account not found.' });

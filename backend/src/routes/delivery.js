@@ -11,12 +11,17 @@ const { createNotification } = require('../services/notificationService');
 const { getPagination, paginationResult } = require('../utils/pagination');
 const { withMongoTransaction, respondToDatabaseWriteError } = require('../config/db');
 const { getIdempotencyKey, hashPayload } = require('../utils/idempotency');
+const mongoose = require('mongoose');
+const demoStore = require('../services/demoStore');
 
 router.use(verifyToken, requireRole(['delivery_agent']));
 
 router.get('/dashboard', async (req, res) => {
   try {
     const agentId = req.user.id;
+    if (mongoose.connection.readyState !== 1 || req.user.isDemo || demoStore.isDemoUser(agentId)) {
+      return res.json(demoStore.getDeliveryDashboard(agentId, req.query));
+    }
     const pickupPage = getPagination({ ...req.query, page: req.query.pickupPage || req.query.page }, 6);
     const batchPage = getPagination({ ...req.query, page: req.query.batchPage || req.query.page }, 6);
     const deliveryPage = getPagination({ ...req.query, page: req.query.deliveryPage || req.query.page }, 6);

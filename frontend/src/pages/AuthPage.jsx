@@ -146,6 +146,36 @@ export default function AuthPage() {
     }
   };
 
+  // 1b. Instant Demo Sign In Handler
+  const handleQuickDemo = async (roleEmail, rolePassword = 'Password123') => {
+    setEmail(roleEmail);
+    setPassword(rolePassword);
+    setErrorMsg('');
+    setLoading(true);
+    try {
+      const data = await apiFetch('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: roleEmail,
+          password: rolePassword
+        })
+      });
+
+      if (data && data.success && data.token && data.user) {
+        showToast(data.message || 'Signed in to Demo successfully!', 'success');
+        loginUser(data.user, data.token);
+      } else {
+        const msg = data?.message || 'Unable to sign in with demo account.';
+        setErrorMsg(msg);
+        showToast(msg, 'error');
+      }
+    } catch (err) {
+      setErrorMsg('Unable to connect to demo account.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   // 2. Register Handler -> Sends Email OTP
   const handleRegister = async (e) => {
     if (e) e.preventDefault();
@@ -678,6 +708,116 @@ export default function AuthPage() {
                 </>
               )}
             </button>
+
+            {/* Quick 1-Click Demo Logins */}
+            <div style={{
+              marginTop: '0.4rem',
+              padding: '0.85rem',
+              borderRadius: '12px',
+              background: 'var(--bg-secondary)',
+              border: '1px dashed var(--border-color)'
+            }}>
+              <div style={{
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                color: 'var(--text-muted)',
+                textTransform: 'uppercase',
+                letterSpacing: '0.05em',
+                marginBottom: '0.55rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between'
+              }}>
+                <span>⚡ 1-Click Demo Sign In</span>
+                <span style={{ fontSize: '0.7rem', color: 'var(--accent-emerald)', fontWeight: 600 }}>Zero Setup</span>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '0.45rem' }}>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickDemo('farmer@healthymilk.com')}
+                  style={{
+                    padding: '0.55rem 0.5rem',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--bg-primary)',
+                    color: 'var(--text-main)',
+                    fontSize: '0.82rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    boxShadow: 'var(--shadow-sm)'
+                  }}
+                >
+                  🌾 Farmer Demo
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickDemo('agent@healthymilk.com')}
+                  style={{
+                    padding: '0.55rem 0.5rem',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--bg-primary)',
+                    color: 'var(--text-main)',
+                    fontSize: '0.82rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    boxShadow: 'var(--shadow-sm)'
+                  }}
+                >
+                  🚚 Agent Demo
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickDemo('consumer@healthymilk.com')}
+                  style={{
+                    padding: '0.55rem 0.5rem',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--bg-primary)',
+                    color: 'var(--text-main)',
+                    fontSize: '0.82rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    boxShadow: 'var(--shadow-sm)'
+                  }}
+                >
+                  🥛 Consumer Demo
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickDemo('admin@healthymilk.com')}
+                  style={{
+                    padding: '0.55rem 0.5rem',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--bg-primary)',
+                    color: 'var(--text-main)',
+                    fontSize: '0.82rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    boxShadow: 'var(--shadow-sm)'
+                  }}
+                >
+                  🛡️ Admin Demo
+                </button>
+              </div>
+            </div>
 
             {/* Switch to Register */}
             <div style={{ textAlign: 'center', fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>

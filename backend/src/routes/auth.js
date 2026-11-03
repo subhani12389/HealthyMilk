@@ -515,6 +515,32 @@ router.post('/login', authLimiter, async (req, res) => {
 
     const cleanEmail = email.trim().toLowerCase();
 
+    // Check for demo account sign-in
+    const { isDemoUser, getDemoUserByEmail } = require('../services/demoStore');
+    if (isDemoUser(cleanEmail)) {
+      if (password !== 'Password123' && password !== 'password' && password !== 'demo') {
+        return res.status(401).json({
+          success: false,
+          message: 'Invalid password for demo account. Please use: Password123'
+        });
+      }
+      const demoUser = getDemoUserByEmail(cleanEmail);
+      const payload = {
+        id: demoUser.id,
+        email: demoUser.email,
+        role: demoUser.role === 'agent' ? 'delivery_agent' : demoUser.role
+      };
+      const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+      const formattedUser = formatUserObject(demoUser);
+      return res.status(200).json({
+        success: true,
+        message: `Welcome to HealthyMilk Demo, ${formattedUser.name}!`,
+        user: formattedUser,
+        token,
+        isDemo: true
+      });
+    }
+
     // Query user including passwordHash
     const user = await User.findOne({ email: cleanEmail }).select('+passwordHash');
 

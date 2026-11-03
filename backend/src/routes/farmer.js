@@ -9,12 +9,18 @@ const { createNotification } = require('../services/notificationService');
 const { getPagination, paginationResult } = require('../utils/pagination');
 const { getIdempotencyKey, hashPayload } = require('../utils/idempotency');
 const { withMongoTransaction, respondToDatabaseWriteError } = require('../config/db');
+const mongoose = require('mongoose');
+const demoStore = require('../services/demoStore');
 
 router.use(verifyToken, requireRole(['farmer']));
 
 // GET /api/farmer/dashboard?farmerId=
 router.get('/dashboard', async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1 || req.user.isDemo || demoStore.isDemoUser(req.user.id)) {
+      return res.json(demoStore.getFarmerDashboard(req.user.id, req.query));
+    }
+
     const farmer = await User.findOne({ _id: req.user.id, role: 'farmer' }).lean();
     if (!farmer) return res.status(404).json({ success: false, message: 'Farmer account not found.' });
 
@@ -103,6 +109,9 @@ router.post('/request-pickup', async (req, res) => {
   try {
     const { liters, notes } = req.body;
     const farmerId = req.user.id;
+    if (mongoose.connection.readyState !== 1 || req.user.isDemo || demoStore.isDemoUser(farmerId)) {
+      return res.status(201).json(demoStore.requestPickup(farmerId, req.body));
+    }
     const vol = Number(liters);
     if (!Number.isFinite(vol) || vol <= 0 || vol > 10000) {
       return res.status(400).json({ success: false, message: 'Please enter a valid milk volume between 0 and 10,000 liters.' });
@@ -180,6 +189,9 @@ router.post('/request-pickup', async (req, res) => {
 // GET /api/farmer/history
 router.get('/history', async (req, res) => {
   const authenticatedFarmerId = req.user.id;
+  if (mongoose.connection.readyState !== 1 || req.user.isDemo || demoStore.isDemoUser(authenticatedFarmerId)) {
+    return res.json(demoStore.getFarmerHistory(authenticatedFarmerId, req.query));
+  }
   const batchFilter = { farmerId: authenticatedFarmerId };
   const transactionFilter = { farmerId: authenticatedFarmerId };
   const search = String(req.query.search || '').trim().slice(0, 100);
@@ -232,6 +244,9 @@ router.get('/history', async (req, res) => {
 router.post('/payout', async (req, res) => {
   const { amount } = req.body;
   const farmerId = req.user.id;
+  if (mongoose.connection.readyState !== 1 || req.user.isDemo || demoStore.isDemoUser(farmerId)) {
+    return res.json(demoStore.requestFarmerPayout(farmerId, req.body));
+  }
   
   const payoutAmt = parseFloat(amount);
   if (!Number.isFinite(payoutAmt) || payoutAmt <= 0) {

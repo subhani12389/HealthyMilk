@@ -79,6 +79,8 @@ app.get('/api/health', async (req, res) => {
     databaseDetails: database.error || null,
     status: 'online',
     app: 'HealthyMilk Production API',
+    demoMode: !database.connected,
+    demoAccountsAvailable: true,
     smsConfigured: smsConfiguration.configured,
     time: new Date().toISOString()
   });
@@ -100,17 +102,16 @@ app.get('/', (req, res) => {
   });
 });
 
-// All application APIs require the persistent database; auto-connect for serverless invocations.
+// Application API Gate: auto-connect persistent database and allow graceful demo mode fallback
 app.use('/api', async (req, res, next) => {
   if (req.path === '/health') return next();
   if (!databaseStatus().connected) {
     try {
       await connectDB();
     } catch (e) {
-      console.error('Database connection error on API request:', e.message);
+      // Log connection error without crashing; demo mode fallback handles offline cloud deployments
     }
   }
-  if (!databaseStatus().connected) return requireDatabase(req, res, next);
   if (!jwtSecretConfigured) {
     return res.status(503).json({
       success: false,

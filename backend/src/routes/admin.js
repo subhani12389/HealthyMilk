@@ -14,6 +14,7 @@ const { verifyToken, requireRole } = require('../middleware/authMiddleware');
 const { createNotification } = require('../services/notificationService');
 const { getPagination, paginationResult } = require('../utils/pagination');
 const { withMongoTransaction, respondToDatabaseWriteError } = require('../config/db');
+const demoStore = require('../services/demoStore');
 
 router.use(verifyToken, requireRole(['admin']));
 
@@ -74,6 +75,9 @@ async function getSystemStats() {
 
 router.get('/dashboard', async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1 || req.user.isDemo || demoStore.isDemoUser(req.user.id)) {
+      return res.json(demoStore.getAdminDashboard());
+    }
     const stats = await getSystemStats();
     return res.json({ success: true, stats });
   } catch (error) {

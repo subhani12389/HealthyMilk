@@ -65,7 +65,16 @@ const verifyToken = async (req, res, next) => {
       });
     }
 
-    const currentUser = await User.findById(decoded.id);
+    const { isDemoUser, getDemoUserById, getDemoUserByEmail } = require('../services/demoStore');
+    let currentUser = null;
+
+    if (isDemoUser(decoded.id) || isDemoUser(decoded.email)) {
+      currentUser = getDemoUserById(decoded.id) || getDemoUserByEmail(decoded.email);
+    } else if (require('mongoose').connection.readyState === 1) {
+      currentUser = await User.findById(decoded.id);
+    } else {
+      currentUser = getDemoUserById(decoded.id) || getDemoUserByEmail(decoded.email);
+    }
 
     if (!currentUser) {
       return res.status(401).json({

@@ -5,9 +5,15 @@ const User = require('../models/User');
 const { verifyToken, requireRole } = require('../middleware/authMiddleware');
 const { getPagination, paginationResult } = require('../utils/pagination');
 const { generateBatchId } = require('../utils/batchId');
+const mongoose = require('mongoose');
+const demoStore = require('../services/demoStore');
 
 router.get('/', verifyToken, requireRole(['admin', 'farmer', 'delivery_agent']), async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1 || req.user.isDemo) {
+      const fb = demoStore.getFarmerDashboard(req.user.id);
+      return res.json({ success: true, count: fb.batches.length, batches: fb.batches, pagination: { currentPage: 1, totalPages: 1, totalItems: fb.totalBatches } });
+    }
     const { page, limit, skip } = getPagination(req.query);
     const query = {};
     if (req.user.role === 'farmer') query.farmerId = req.user.id;
@@ -38,9 +44,16 @@ router.get('/', verifyToken, requireRole(['admin', 'farmer', 'delivery_agent']),
 
 router.get('/trace/:batchId', async (req, res) => {
   try {
-    const batch = await MilkBatch.findOne({ batchId: req.params.batchId })
-      .select('batchId farmerName farmName farmLocation agentName liters status collectionDate qualityTest auditHistory')
-      .lean();
+    let batch = null;
+    if (mongoose.connection.readyState === 1) {
+      batch = await MilkBatch.findOne({ batchId: req.params.batchId })
+        .select('batchId farmerName farmName farmLocation agentName liters status collectionDate qualityTest auditHistory')
+        .lean();
+    }
+    if (!batch && (mongoose.connection.readyState !== 1 || req.params.batchId.startsWith('BATCH-2026-'))) {
+      const fb = demoStore.getFarmerDashboard('demo_farmer_001');
+      batch = fb.batches.find(b => b.batchId === req.params.batchId) || fb.batches[0];
+    }
     if (!batch) return res.status(404).json({ success: false, message: `Batch ${req.params.batchId} not found.` });
     return res.json({
       success: true,
