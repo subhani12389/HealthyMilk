@@ -408,26 +408,50 @@ const DEMO_PRODUCTS = [
   }
 ];
 
-// Helper: Check if an email or user ID belongs to the demo set
+// Runtime in-memory stores for newly registered users when running without MongoDB
+const registeredDemoUsers = new Map(); // email -> user record (includes passwordHash, never returned by formatUserObject)
+const demoOtpChallenges = new Map();   // email -> { email, userId, hashedOtp, purpose, expiresAt, resendCooldownEnd, attempts }
+const demoResetTokens = new Map();     // hashedToken -> { email, expiresAt }
+
+const BUILT_IN_DEMO_EMAILS = new Set([
+  'farmer@healthymilk.com',
+  'agent@healthymilk.com',
+  'delivery@healthymilk.com',
+  'consumer@healthymilk.com',
+  'admin@healthymilk.com'
+]);
+
+function normalizeEmail(email) {
+  return String(email || '').toLowerCase().trim();
+}
+
+function isBuiltInDemoEmail(email) {
+  return BUILT_IN_DEMO_EMAILS.has(normalizeEmail(email));
+}
+
+// Helper: Check if an email or user ID belongs to the demo set (built-in or registered in demo mode)
 function isDemoUser(idOrEmail) {
   if (!idOrEmail) return false;
-  const str = String(idOrEmail).toLowerCase().trim();
-  if (str.includes('demo_')) return true;
-  if (str === 'farmer@healthymilk.com' || str === 'agent@healthymilk.com' || 
-      str === 'consumer@healthymilk.com' || str === 'admin@healthymilk.com' ||
-      str === 'delivery@healthymilk.com') {
-    return true;
+  const str = normalizeEmail(idOrEmail);
+  if (str.startsWith('demo_') || str.includes('demo_')) return true;
+  if (BUILT_IN_DEMO_EMAILS.has(str)) return true;
+  if (registeredDemoUsers.has(str)) return true;
+  for (const user of registeredDemoUsers.values()) {
+    if (String(user.id).toLowerCase() === str || String(user._id).toLowerCase() === str) {
+      return true;
+    }
   }
   return false;
 }
 
 function getDemoUserByEmail(email) {
-  const clean = String(email || '').toLowerCase().trim();
+  const clean = normalizeEmail(email);
   if (clean === 'farmer@healthymilk.com') return { ...DEMO_USERS.farmer };
   if (clean === 'agent@healthymilk.com' || clean === 'delivery@healthymilk.com') return { ...DEMO_USERS.delivery_agent };
   if (clean === 'consumer@healthymilk.com') return { ...DEMO_USERS.consumer };
   if (clean === 'admin@healthymilk.com') return { ...DEMO_USERS.admin };
-  return null;
+  const registered = registeredDemoUsers.get(clean);
+  return registered ? { ...registered } : null;
 }
 
 function getDemoUserById(id) {
@@ -437,8 +461,160 @@ function getDemoUserById(id) {
       return { ...DEMO_USERS[key] };
     }
   }
+  for (const user of registeredDemoUsers.values()) {
+    if (String(user.id) === str || String(user._id) === str) {
+      return { ...user };
+    }
+  }
   return null;
 }
+
+function upsertRegisteredDemoUser(userData) {
+  const cleanEmail = normalizeEmail(userData.email);
+  const existing = registeredDemoUsers.get(cleanEmail);
+  const stableId = existing?.id || userData.id || `demo_user_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 12)}`;
+  const role = userData.role === 'agent' ? 'delivery_agent' : (userData.role || existing?.role || 'consumer');
+  const now = new Date().toISOString();
+
+  const record = {
+    ...(existing || {}),
+    ...userData,
+    id: stableId,
+    _id: stableId,
+    email: cleanEmail,
+    role,
+    phoneNumber: userData.phoneNumber !== undefined ? userData.phoneNumber : (existing?.phoneNumber || ''),
+    phone: userData.phoneNumber !== undefined ? userData.phoneNumber : (existing?.phone || ''),
+    countryCode: userData.countryCode || existing?.countryCode || '+91',
+    farmName: userData.farmName !== undefined ? userData.farmName : (existing?.farmName || (role === 'farmer' ? `${userData.name || 'My'}'s Dairy Farm` : '')),
+    location: userData.location || existing?.location || 'Kaira Valley, Anand',
+    address: userData.address !== undefined ? userData.address : (existing?.address || (role === 'consumer' ? '123 Green Valley, Sector 14' : '')),
+    vehicleNo: userData.vehicleNo !== undefined ? userData.vehicleNo : (existing?.vehicleNo || (role === 'delivery_agent' ? 'GJ-07-MK-4421' : '')),
+    assignedArea: userData.assignedArea !== undefined ? userData.assignedArea : (existing?.assignedArea || (role === 'delivery_agent' ? 'Sector 14 & Green Valley' : '')),
+    cattleCount: userData.cattleCount ?? existing?.cattleCount ?? 15,
+    balance: userData.balance ?? existing?.balance ?? 0,
+    rating: userData.rating ?? existing?.rating ?? 5.0,
+    totalDeliveries: userData.totalDeliveries ?? existing?.totalDeliveries ?? 0,
+    bankDetails: userData.bankDetails || existing?.bankDetails || {
+      accountNo: 'XXXX-XXXX-8921',
+      ifsc: 'SBIN0004123',
+      bankName: 'State Bank of India'
+    },
+    isActive: userData.isActive !== undefined ? userData.isActive : (existing?.isActive ?? true),
+    isEmailVerified: userData.isEmailVerified !== undefined ? userData.isEmailVerified : (existing?.isEmailVerified ?? false),
+    isPhoneVerified: userData.isPhoneVerified !== undefined ? userData.isPhoneVerified : true,
+    isDemo: true,
+    createdAt: existing?.createdAt || userData.createdAt || now,
+    updatedAt: now
+  };
+
+  registeredDemoUsers.set(cleanEmail, record);
+  return { ...record };
+}
+
+function initDemoConsumerSubscription(user) {
+  if (!user || user.role !== 'consumer') return user;
+  if (user.subscription) return user;
+  const start = new Date();
+  const defaultDays = 30;
+  const subId = `SUB-${crypto.randomUUID()}`;
+  const sub = {
+    id: subId,
+    subscriptionId: subId,
+    consumerId: user.id,
+    planName: 'Pure Fresh A2 Cow Milk',
+    planType: 'Daily',
+    dailyLiters: 2,
+    totalDays: defaultDays,
+    daysRemaining: defaultDays,
+    status: 'Active',
+    schedule: 'Daily',
+    pricePerLiter: 65,
+    totalAmountPaid: 3900,
+    deliveryTimeSlot: '6:30 AM - 7:30 AM',
+    deliveryAddress: user.address || '123 Green Valley, Sector 14',
+    startDate: start.toISOString(),
+    endDate: new Date(start.getTime() + defaultDays * 86400000).toISOString()
+  };
+  const updated = upsertRegisteredDemoUser({ ...user, subscription: sub });
+  return updated;
+}
+
+function saveDemoOtpChallenge(email, challenge) {
+  const cleanEmail = normalizeEmail(email);
+  const stored = {
+    ...challenge,
+    email: cleanEmail,
+    expiresAt: challenge.expiresAt instanceof Date ? challenge.expiresAt.toISOString() : challenge.expiresAt,
+    resendCooldownEnd: challenge.resendCooldownEnd instanceof Date ? challenge.resendCooldownEnd.toISOString() : challenge.resendCooldownEnd,
+    attempts: Number(challenge.attempts || 0)
+  };
+  demoOtpChallenges.set(cleanEmail, stored);
+  return { ...stored };
+}
+
+function getDemoOtpChallenge(email) {
+  const challenge = demoOtpChallenges.get(normalizeEmail(email));
+  return challenge ? { ...challenge } : null;
+}
+
+function deleteDemoOtpChallenge(email) {
+  return demoOtpChallenges.delete(normalizeEmail(email));
+}
+
+function saveDemoResetToken(hashedToken, email, expiresAt) {
+  const stored = {
+    email: normalizeEmail(email),
+    expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt
+  };
+  demoResetTokens.set(hashedToken, stored);
+  return stored;
+}
+
+function getDemoResetToken(hashedToken) {
+  const stored = demoResetTokens.get(hashedToken);
+  return stored ? { ...stored } : null;
+}
+
+function deleteDemoResetToken(hashedToken) {
+  return demoResetTokens.delete(hashedToken);
+}
+
+// Reconstruct a minimal sanitized user from a server-verified JWT when serverless memory is cold
+function buildDemoUserFromTokenPayload(decoded) {
+  if (!decoded || !decoded.id || !decoded.email) return null;
+  const role = decoded.role === 'agent' ? 'delivery_agent' : (decoded.role || 'consumer');
+  return {
+    id: decoded.id,
+    _id: decoded.id,
+    email: normalizeEmail(decoded.email),
+    name: decoded.name || (role === 'farmer' ? 'Farmer User' : role === 'delivery_agent' ? 'Delivery Agent' : role === 'admin' ? 'System Admin' : 'Consumer User'),
+    role,
+    phoneNumber: decoded.phoneNumber || '',
+    phone: decoded.phoneNumber || '',
+    countryCode: '+91',
+    farmName: decoded.farmName || (role === 'farmer' ? `${decoded.name || 'My'}'s Dairy Farm` : ''),
+    location: decoded.location || 'Kaira Valley, Anand',
+    address: decoded.address || (role === 'consumer' ? '123 Green Valley, Sector 14' : ''),
+    vehicleNo: decoded.vehicleNo || (role === 'delivery_agent' ? 'GJ-07-MK-4421' : ''),
+    assignedArea: decoded.assignedArea || (role === 'delivery_agent' ? 'Sector 14 & Green Valley' : ''),
+    balance: 0,
+    rating: 5.0,
+    cattleCount: 15,
+    totalDeliveries: 0,
+    bankDetails: {
+      accountNo: 'XXXX-XXXX-8921',
+      ifsc: 'SBIN0004123',
+      bankName: 'State Bank of India'
+    },
+    subscription: role === 'consumer' ? DEMO_USERS.consumer.subscription : null,
+    isActive: true,
+    isEmailVerified: true,
+    isPhoneVerified: true,
+    isDemo: true
+  };
+}
+
 
 // Farmer Dashboard Handlers
 function getFarmerDashboard(farmerId, query = {}) {
@@ -625,9 +801,19 @@ function getAdminDashboard() {
 module.exports = {
   DEMO_USERS,
   DEMO_PRODUCTS,
+  isBuiltInDemoEmail,
   isDemoUser,
   getDemoUserByEmail,
   getDemoUserById,
+  upsertRegisteredDemoUser,
+  initDemoConsumerSubscription,
+  saveDemoOtpChallenge,
+  getDemoOtpChallenge,
+  deleteDemoOtpChallenge,
+  saveDemoResetToken,
+  getDemoResetToken,
+  deleteDemoResetToken,
+  buildDemoUserFromTokenPayload,
   getFarmerDashboard,
   getFarmerHistory,
   requestPickup,

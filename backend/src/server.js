@@ -18,6 +18,7 @@ const { jwtSecretConfigured } = require('./middleware/authMiddleware');
 const { getSmsConfigurationStatus } = require('./services/smsService');
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 
 // Audit SMS Provider Configuration Status
@@ -133,6 +134,9 @@ app.use('/api/admin', adminRoutes);
 
 // Global Error Handler
 app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400 && 'body' in err))) {
+    return res.status(400).json({ success: false, message: 'Invalid JSON request payload.' });
+  }
   console.error('Unhandled Global Error:', err);
   
   if (err.code === 11000) {

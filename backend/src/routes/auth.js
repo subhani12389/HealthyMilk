@@ -3,11 +3,68 @@ const router = express.Router();
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const EmailOtpChallenge = require('../models/EmailOtpChallenge');
 const Subscription = require('../models/Subscription');
 const { JWT_SECRET, authLimiter, verifyToken } = require('../middleware/authMiddleware');
 const { sendVerificationEmail, maskEmail } = require('../services/emailService');
+const demoStore = require('../services/demoStore');
+
+const isDbConnected = () => mongoose.connection.readyState === 1;
+
+const signSessionToken = (user, isDemoMode = false) => {
+  const role = user.role === 'agent' ? 'delivery_agent' : (user.role || 'consumer');
+  const id = user._id ? user._id.toString() : user.id;
+  const payload = { id, email: user.email, role };
+  if (isDemoMode || user.isDemo) {
+    payload.isDemo = true;
+    payload.name = user.name || '';
+    payload.phoneNumber = user.phoneNumber || user.phone || '';
+    payload.farmName = user.farmName || '';
+    payload.location = user.location || 'Kaira Valley, Anand';
+    payload.address = user.address || '';
+    payload.vehicleNo = user.vehicleNo || '';
+    payload.assignedArea = user.assignedArea || '';
+  }
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+};
+
+const signDemoVerificationToken = (user, hashedOtp, expiresAt, resendCooldownEnd, attempts = 0) => {
+  // Never include password or passwordHash in any token sent to the client
+  return jwt.sign(
+    {
+      purpose: 'email_verification_state',
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role === 'agent' ? 'delivery_agent' : user.role,
+      phoneNumber: user.phoneNumber || '',
+      farmName: user.farmName || '',
+      address: user.address || '',
+      vehicleNo: user.vehicleNo || '',
+      assignedArea: user.assignedArea || '',
+      hashedOtp,
+      expiresAt: expiresAt instanceof Date ? expiresAt.toISOString() : expiresAt,
+      resendCooldownEnd: resendCooldownEnd instanceof Date ? resendCooldownEnd.toISOString() : resendCooldownEnd,
+      attempts
+    },
+    JWT_SECRET,
+    { expiresIn: '15m' }
+  );
+};
+
+const verifyDemoVerificationToken = (token, cleanEmail) => {
+  if (!token || typeof token !== 'string') return null;
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    if (!decoded || decoded.purpose !== 'email_verification_state') return null;
+    if (cleanEmail && String(decoded.email || '').toLowerCase().trim() !== cleanEmail) return null;
+    return decoded;
+  } catch (e) {
+    return null;
+  }
+};
 
 // Helper: Password strength validator
 // Minimum 8 characters, at least one uppercase letter, one lowercase letter, and one number
@@ -85,6 +142,7 @@ const formatUserObject = (u) => {
 // ==========================================
 router.post('/register', authLimiter, async (req, res) => {
   try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
     const {
       email,
       password,
@@ -96,7 +154,7 @@ router.post('/register', authLimiter, async (req, res) => {
       address,
       vehicleNo,
       assignedArea
-    } = req.body;
+    } = body;
 
     // Validate email
     if (!email || !isValidEmail(email)) {
@@ -144,6 +202,77 @@ router.post('/register', authLimiter, async (req, res) => {
       });
     }
 
+    // Prevent overwriting built-in demo accounts
+    if (demoStore.isBuiltInDemoEmail(cleanEmail)) {
+      return res.status(409).json({
+        success: false,
+        message: 'This demo email is already registered. Please sign in with Password123 or use 1-Click Demo Sign In.'
+      });
+    }
+
+    // Offline / Cloud Demo Mode fallback (when external MongoDB is disconnected)
+    if (!isDbConnected()) {
+      const existingDemo = demoStore.getDemoUserByEmail(cleanEmail);
+      if (existingDemo && existingDemo.isEmailVerified) {
+        return res.status(409).json({
+          success: false,
+          message: 'An account with this email address already exists. Please sign in.'
+        });
+      }
+
+      const passwordHash = await bcrypt.hash(password, 10);
+      const demoUser = demoStore.upsertRegisteredDemoUser({
+        email: cleanEmail,
+        passwordHash,
+        name: displayName,
+        role: selectedRole,
+        phoneNumber: String(phoneNumber || '').trim(),
+        farmName: farmName ? String(farmName).trim() : (selectedRole === 'farmer' ? `${displayName}'s Dairy Farm` : ''),
+        address: address ? String(address).trim() : (selectedRole === 'consumer' ? '123 Green Valley, Sector 14' : ''),
+        vehicleNo: vehicleNo ? String(vehicleNo).trim() : (selectedRole === 'delivery_agent' ? 'GJ-07-MK-4421' : ''),
+        assignedArea: assignedArea ? String(assignedArea).trim() : (selectedRole === 'delivery_agent' ? 'Sector 14 & Green Valley' : ''),
+        isEmailVerified: false,
+        isActive: true
+      });
+
+      const rawOtp = crypto.randomInt(100000, 1000000).toString();
+      const hashedOtp = hashString(rawOtp);
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+      const resendCooldownEnd = new Date(Date.now() + 60 * 1000);
+
+      demoStore.saveDemoOtpChallenge(cleanEmail, {
+        userId: demoUser.id,
+        hashedOtp,
+        purpose: 'email_verification',
+        expiresAt,
+        resendCooldownEnd,
+        attempts: 0
+      });
+
+      const emailResult = await sendVerificationEmail({
+        toEmail: cleanEmail,
+        otp: rawOtp,
+        name: displayName
+      });
+
+      const verificationToken = signDemoVerificationToken(demoUser, hashedOtp, expiresAt, resendCooldownEnd, 0);
+      const displayMaskedEmail = maskEmail(cleanEmail);
+
+      return res.status(201).json({
+        success: true,
+        requiresEmailVerification: true,
+        message: `We sent a 6-digit verification code to ${displayMaskedEmail}. Please verify your email to continue.`,
+        email: cleanEmail,
+        maskedEmail: displayMaskedEmail,
+        expiresSeconds: 300,
+        resendCooldownSeconds: 60,
+        emailDelivery: emailResult.providerStatus,
+        devOtp: emailResult.devOtp || undefined,
+        verificationToken,
+        isDemo: true
+      });
+    }
+
     // Check for existing verified user with this email
     const existingUser = await User.findOne({ email: cleanEmail });
     if (existingUser && existingUser.isEmailVerified) {
@@ -162,11 +291,11 @@ router.post('/register', authLimiter, async (req, res) => {
       existingUser.passwordHash = passwordHash;
       existingUser.name = displayName;
       existingUser.role = selectedRole;
-      existingUser.phoneNumber = (phoneNumber || '').trim();
-      if (farmName) existingUser.farmName = farmName.trim();
-      if (address) existingUser.address = address.trim();
-      if (vehicleNo) existingUser.vehicleNo = vehicleNo.trim();
-      if (assignedArea) existingUser.assignedArea = assignedArea.trim();
+      existingUser.phoneNumber = String(phoneNumber || '').trim();
+      if (farmName) existingUser.farmName = String(farmName).trim();
+      if (address) existingUser.address = String(address).trim();
+      if (vehicleNo) existingUser.vehicleNo = String(vehicleNo).trim();
+      if (assignedArea) existingUser.assignedArea = String(assignedArea).trim();
       await existingUser.save();
       userDoc = existingUser;
     } else {
@@ -176,11 +305,11 @@ router.post('/register', authLimiter, async (req, res) => {
         passwordHash,
         name: displayName,
         role: selectedRole,
-        phoneNumber: (phoneNumber || '').trim(),
-        farmName: farmName ? farmName.trim() : (selectedRole === 'farmer' ? `${displayName}'s Dairy Farm` : ''),
-        address: address ? address.trim() : (selectedRole === 'consumer' ? '123 Green Valley, Sector 14' : ''),
-        vehicleNo: vehicleNo ? vehicleNo.trim() : (selectedRole === 'delivery_agent' ? 'GJ-07-MK-4421' : ''),
-        assignedArea: assignedArea ? assignedArea.trim() : (selectedRole === 'delivery_agent' ? 'Sector 14 & Green Valley' : ''),
+        phoneNumber: String(phoneNumber || '').trim(),
+        farmName: farmName ? String(farmName).trim() : (selectedRole === 'farmer' ? `${displayName}'s Dairy Farm` : ''),
+        address: address ? String(address).trim() : (selectedRole === 'consumer' ? '123 Green Valley, Sector 14' : ''),
+        vehicleNo: vehicleNo ? String(vehicleNo).trim() : (selectedRole === 'delivery_agent' ? 'GJ-07-MK-4421' : ''),
+        assignedArea: assignedArea ? String(assignedArea).trim() : (selectedRole === 'delivery_agent' ? 'Sector 14 & Green Valley' : ''),
         isEmailVerified: false,
         isActive: true
       });
@@ -252,7 +381,8 @@ router.post('/register', authLimiter, async (req, res) => {
 // ==========================================
 router.post('/verify-email', authLimiter, async (req, res) => {
   try {
-    const { email, otp } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { email, otp, verificationToken } = body;
 
     if (!email || !isValidEmail(email) || !/^\d{6}$/.test(String(otp || ''))) {
       return res.status(400).json({
@@ -262,6 +392,118 @@ router.post('/verify-email', authLimiter, async (req, res) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
+
+    // Offline / Cloud Demo Mode fallback (supports both in-memory & stateless serverless verification)
+    if (!isDbConnected()) {
+      const memChallenge = demoStore.getDemoOtpChallenge(cleanEmail);
+      const tokenChallenge = verifyDemoVerificationToken(verificationToken, cleanEmail);
+      const challenge = memChallenge || tokenChallenge;
+
+      if (!challenge) {
+        return res.status(400).json({
+          success: false,
+          message: 'No active verification code found for this email. Please request a new code.'
+        });
+      }
+
+      const expiresAtMs = new Date(challenge.expiresAt).getTime();
+      if (Date.now() > expiresAtMs) {
+        demoStore.deleteDemoOtpChallenge(cleanEmail);
+        return res.status(400).json({
+          success: false,
+          message: 'Verification code has expired. Please request a new one.'
+        });
+      }
+
+      const currentAttempts = Number(challenge.attempts || 0);
+      if (currentAttempts >= 5) {
+        demoStore.deleteDemoOtpChallenge(cleanEmail);
+        return res.status(400).json({
+          success: false,
+          message: 'Maximum verification attempts exceeded. Please request a new verification code.'
+        });
+      }
+
+      const candidateHash = Buffer.from(hashString(otp));
+      const storedHash = Buffer.from(String(challenge.hashedOtp || ''));
+      const isMatch = candidateHash.length === storedHash.length &&
+        crypto.timingSafeEqual(candidateHash, storedHash);
+
+      if (!isMatch) {
+        const nextAttempts = currentAttempts + 1;
+        if (nextAttempts >= 5) {
+          demoStore.deleteDemoOtpChallenge(cleanEmail);
+          return res.status(400).json({
+            success: false,
+            message: 'Maximum verification attempts exceeded. Please request a new code.'
+          });
+        }
+        if (memChallenge) {
+          demoStore.saveDemoOtpChallenge(cleanEmail, { ...memChallenge, attempts: nextAttempts });
+        }
+        const pendingUser = demoStore.getDemoUserByEmail(cleanEmail) || tokenChallenge || { id: challenge.userId, email: cleanEmail, role: 'consumer' };
+        const updatedVerificationToken = signDemoVerificationToken(
+          pendingUser,
+          challenge.hashedOtp,
+          challenge.expiresAt,
+          challenge.resendCooldownEnd || new Date().toISOString(),
+          nextAttempts
+        );
+        const remaining = 5 - nextAttempts;
+        return res.status(400).json({
+          success: false,
+          message: `Invalid verification code. Please try again. (${remaining} attempt${remaining === 1 ? '' : 's'} remaining)`,
+          verificationToken: updatedVerificationToken
+        });
+      }
+
+      demoStore.deleteDemoOtpChallenge(cleanEmail);
+
+      let targetUser = demoStore.getDemoUserByEmail(cleanEmail);
+      if (!targetUser && tokenChallenge) {
+        targetUser = demoStore.upsertRegisteredDemoUser({
+          id: tokenChallenge.id,
+          email: cleanEmail,
+          name: tokenChallenge.name,
+          role: tokenChallenge.role,
+          phoneNumber: tokenChallenge.phoneNumber,
+          farmName: tokenChallenge.farmName,
+          address: tokenChallenge.address,
+          vehicleNo: tokenChallenge.vehicleNo,
+          assignedArea: tokenChallenge.assignedArea,
+          isEmailVerified: true,
+          isActive: true,
+          lastLoginAt: new Date().toISOString()
+        });
+      } else if (targetUser) {
+        targetUser = demoStore.upsertRegisteredDemoUser({
+          ...targetUser,
+          isEmailVerified: true,
+          isActive: true,
+          lastLoginAt: new Date().toISOString()
+        });
+      } else {
+        return res.status(404).json({
+          success: false,
+          message: 'User account not found. Please register again.'
+        });
+      }
+
+      if (targetUser.role === 'consumer') {
+        targetUser = demoStore.initDemoConsumerSubscription(targetUser);
+      }
+
+      const token = signSessionToken(targetUser, true);
+      const formattedUser = formatUserObject(targetUser);
+
+      return res.status(200).json({
+        success: true,
+        message: `Email verified successfully! Welcome to HealthyMilk, ${formattedUser.name}.`,
+        user: formattedUser,
+        token,
+        isDemo: true
+      });
+    }
 
     const challenge = await EmailOtpChallenge.findOne({
       email: cleanEmail,
@@ -379,13 +621,7 @@ router.post('/verify-email', authLimiter, async (req, res) => {
     }
 
     // Issue JWT Access Token
-    const payload = {
-      id: targetUser._id.toString(),
-      email: targetUser.email,
-      role: targetUser.role === 'agent' ? 'delivery_agent' : targetUser.role
-    };
-
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+    const token = signSessionToken(targetUser, false);
     const formattedUser = formatUserObject(targetUser);
 
     return res.status(200).json({
@@ -409,7 +645,8 @@ router.post('/verify-email', authLimiter, async (req, res) => {
 // ==========================================
 router.post('/resend-verification', authLimiter, async (req, res) => {
   try {
-    const { email } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { email, verificationToken } = body;
 
     if (!email || !isValidEmail(email)) {
       return res.status(400).json({
@@ -419,6 +656,85 @@ router.post('/resend-verification', authLimiter, async (req, res) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
+
+    // Offline / Cloud Demo Mode fallback
+    if (!isDbConnected()) {
+      const tokenChallenge = verifyDemoVerificationToken(verificationToken, cleanEmail);
+      const demoUser = demoStore.getDemoUserByEmail(cleanEmail) || (tokenChallenge ? {
+        id: tokenChallenge.id,
+        email: cleanEmail,
+        name: tokenChallenge.name,
+        role: tokenChallenge.role,
+        phoneNumber: tokenChallenge.phoneNumber,
+        farmName: tokenChallenge.farmName,
+        address: tokenChallenge.address,
+        vehicleNo: tokenChallenge.vehicleNo,
+        assignedArea: tokenChallenge.assignedArea,
+        isEmailVerified: false
+      } : null);
+
+      if (!demoUser) {
+        return res.status(400).json({
+          success: false,
+          message: 'No account found with this email address. Please register again.'
+        });
+      }
+
+      if (demoUser.isEmailVerified) {
+        return res.status(400).json({
+          success: false,
+          message: 'This account email is already verified. Please sign in.'
+        });
+      }
+
+      const currentChallenge = demoStore.getDemoOtpChallenge(cleanEmail) || tokenChallenge;
+      if (currentChallenge && currentChallenge.resendCooldownEnd) {
+        const cooldownEndMs = new Date(currentChallenge.resendCooldownEnd).getTime();
+        if (cooldownEndMs > Date.now()) {
+          const waitSeconds = Math.ceil((cooldownEndMs - Date.now()) / 1000);
+          return res.status(429).json({
+            success: false,
+            message: `Please wait ${waitSeconds} seconds before requesting another verification code.`
+          });
+        }
+      }
+
+      const rawOtp = crypto.randomInt(100000, 1000000).toString();
+      const hashedOtp = hashString(rawOtp);
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+      const resendCooldownEnd = new Date(Date.now() + 60 * 1000);
+
+      demoStore.saveDemoOtpChallenge(cleanEmail, {
+        userId: demoUser.id,
+        hashedOtp,
+        purpose: 'email_verification',
+        expiresAt,
+        resendCooldownEnd,
+        attempts: 0
+      });
+
+      const emailResult = await sendVerificationEmail({
+        toEmail: cleanEmail,
+        otp: rawOtp,
+        name: demoUser.name
+      });
+
+      const updatedToken = signDemoVerificationToken(demoUser, hashedOtp, expiresAt, resendCooldownEnd, 0);
+      const displayMasked = maskEmail(cleanEmail);
+
+      return res.status(200).json({
+        success: true,
+        message: `A new verification code has been sent to ${displayMasked}.`,
+        maskedEmail: displayMasked,
+        expiresSeconds: 300,
+        resendCooldownSeconds: 60,
+        emailDelivery: emailResult.providerStatus,
+        devOtp: emailResult.devOtp || undefined,
+        verificationToken: updatedToken,
+        isDemo: true
+      });
+    }
+
     const user = await User.findOne({ email: cleanEmail });
 
     if (!user) {
@@ -504,9 +820,10 @@ router.post('/resend-verification', authLimiter, async (req, res) => {
 // ==========================================
 router.post('/login', authLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { email, password } = body;
 
-    if (!email || !password) {
+    if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({
         success: false,
         message: 'Email and password are required.'
@@ -515,26 +832,103 @@ router.post('/login', authLimiter, async (req, res) => {
 
     const cleanEmail = email.trim().toLowerCase();
 
-    // Check for demo account sign-in
-    const { isDemoUser, getDemoUserByEmail } = require('../services/demoStore');
-    if (isDemoUser(cleanEmail)) {
+    // Check for built-in demo account sign-in
+    if (demoStore.isBuiltInDemoEmail(cleanEmail)) {
       if (password !== 'Password123' && password !== 'password' && password !== 'demo') {
         return res.status(401).json({
           success: false,
           message: 'Invalid password for demo account. Please use: Password123'
         });
       }
-      const demoUser = getDemoUserByEmail(cleanEmail);
-      const payload = {
-        id: demoUser.id,
-        email: demoUser.email,
-        role: demoUser.role === 'agent' ? 'delivery_agent' : demoUser.role
-      };
-      const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+      const demoUser = demoStore.getDemoUserByEmail(cleanEmail);
+      const token = signSessionToken(demoUser, true);
       const formattedUser = formatUserObject(demoUser);
       return res.status(200).json({
         success: true,
         message: `Welcome to HealthyMilk Demo, ${formattedUser.name}!`,
+        user: formattedUser,
+        token,
+        isDemo: true
+      });
+    }
+
+    // Offline / Cloud Demo Mode fallback for newly registered accounts
+    if (!isDbConnected()) {
+      const demoAccount = demoStore.getDemoUserByEmail(cleanEmail);
+      if (!demoAccount || !demoAccount.passwordHash) {
+        return res.status(401).json({
+          success: false,
+          message: 'Account not found. The cloud database is currently in Demo Mode — please register a new account or use a 1-Click Demo Sign In button below.'
+        });
+      }
+
+      const isMatch = await bcrypt.compare(password, demoAccount.passwordHash);
+      if (!isMatch) {
+        return res.status(401).json({
+          success: false,
+          message: 'Invalid email or password.'
+        });
+      }
+
+      if (demoAccount.isEmailVerified === false) {
+        let challenge = demoStore.getDemoOtpChallenge(cleanEmail);
+        let devOtp;
+        if (!challenge || Date.now() > new Date(challenge.expiresAt).getTime()) {
+          const rawOtp = crypto.randomInt(100000, 1000000).toString();
+          const hashedOtp = hashString(rawOtp);
+          const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+          const resendCooldownEnd = new Date(Date.now() + 60 * 1000);
+          challenge = demoStore.saveDemoOtpChallenge(cleanEmail, {
+            userId: demoAccount.id,
+            hashedOtp,
+            purpose: 'email_verification',
+            expiresAt,
+            resendCooldownEnd,
+            attempts: 0
+          });
+          const emailResult = await sendVerificationEmail({
+            toEmail: cleanEmail,
+            otp: rawOtp,
+            name: demoAccount.name
+          });
+          devOtp = emailResult.devOtp;
+        }
+        const verificationToken = signDemoVerificationToken(
+          demoAccount,
+          challenge.hashedOtp,
+          challenge.expiresAt,
+          challenge.resendCooldownEnd,
+          challenge.attempts || 0
+        );
+        return res.status(403).json({
+          success: false,
+          unverified: true,
+          email: demoAccount.email,
+          maskedEmail: maskEmail(demoAccount.email),
+          verificationToken,
+          devOtp,
+          resendCooldownSeconds: Math.max(0, Math.ceil((new Date(challenge.resendCooldownEnd).getTime() - Date.now()) / 1000)),
+          message: 'Your email address is not verified yet. Please enter the verification code sent to your email.'
+        });
+      }
+
+      if (demoAccount.isActive === false) {
+        return res.status(403).json({
+          success: false,
+          message: 'Your account has been deactivated. Please contact support.'
+        });
+      }
+
+      const updatedUser = demoStore.upsertRegisteredDemoUser({
+        ...demoAccount,
+        lastLoginAt: new Date().toISOString()
+      });
+      const token = signSessionToken(updatedUser, true);
+      const formattedUser = formatUserObject(updatedUser);
+
+      return res.status(200).json({
+        success: true,
+        message: `Welcome back, ${formattedUser.name}!`,
         user: formattedUser,
         token,
         isDemo: true
@@ -584,13 +978,7 @@ router.post('/login', authLimiter, async (req, res) => {
     await user.save();
 
     // Issue JWT Access Token
-    const payload = {
-      id: user._id.toString(),
-      email: user.email,
-      role: user.role === 'agent' ? 'delivery_agent' : user.role
-    };
-
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+    const token = signSessionToken(user, false);
     const formattedUser = formatUserObject(user);
 
     return res.status(200).json({
@@ -614,7 +1002,8 @@ router.post('/login', authLimiter, async (req, res) => {
 // ==========================================
 router.post('/forgot-password', authLimiter, async (req, res) => {
   try {
-    const { email } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { email } = body;
 
     if (!email || !isValidEmail(email)) {
       return res.status(400).json({
@@ -624,13 +1013,36 @@ router.post('/forgot-password', authLimiter, async (req, res) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const user = await User.findOne({ email: cleanEmail });
 
     // Account enumeration protection: Always return standard message
     const genericResponse = {
       success: true,
       message: 'If an account exists for this email, password reset instructions have been generated.'
     };
+
+    if (!isDbConnected()) {
+      if (demoStore.isBuiltInDemoEmail(cleanEmail)) {
+        return res.status(200).json({
+          success: true,
+          message: 'Built-in demo accounts use the fixed password: Password123'
+        });
+      }
+      const demoUser = demoStore.getDemoUserByEmail(cleanEmail);
+      if (!demoUser) {
+        return res.status(200).json(genericResponse);
+      }
+      const rawResetToken = crypto.randomBytes(32).toString('hex');
+      const hashedToken = hashString(rawResetToken);
+      const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+      demoStore.saveDemoResetToken(hashedToken, cleanEmail, expiresAt);
+      return res.status(200).json({
+        ...genericResponse,
+        resetToken: rawResetToken,
+        isDemo: true
+      });
+    }
+
+    const user = await User.findOne({ email: cleanEmail });
 
     if (!user) {
       return res.status(200).json(genericResponse);
@@ -664,7 +1076,8 @@ router.post('/forgot-password', authLimiter, async (req, res) => {
 // ==========================================
 router.post('/reset-password', authLimiter, async (req, res) => {
   try {
-    const { resetToken, token, newPassword, password } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { resetToken, token, newPassword, password } = body;
     const suppliedToken = resetToken || token;
     const suppliedPassword = newPassword || password;
 
@@ -683,6 +1096,33 @@ router.post('/reset-password', authLimiter, async (req, res) => {
     }
 
     const hashedToken = hashString(suppliedToken);
+
+    if (!isDbConnected()) {
+      const resetRecord = demoStore.getDemoResetToken(hashedToken);
+      if (!resetRecord || Date.now() > new Date(resetRecord.expiresAt).getTime()) {
+        demoStore.deleteDemoResetToken(hashedToken);
+        return res.status(400).json({
+          success: false,
+          message: 'Password reset link is invalid or has expired. Please request a new one.'
+        });
+      }
+      const demoUser = demoStore.getDemoUserByEmail(resetRecord.email);
+      if (!demoUser) {
+        demoStore.deleteDemoResetToken(hashedToken);
+        return res.status(400).json({
+          success: false,
+          message: 'Account not found. Please register again.'
+        });
+      }
+      const passwordHash = await bcrypt.hash(suppliedPassword, 10);
+      demoStore.upsertRegisteredDemoUser({ ...demoUser, passwordHash });
+      demoStore.deleteDemoResetToken(hashedToken);
+      return res.status(200).json({
+        success: true,
+        message: 'Password updated successfully! Please sign in with your new password.',
+        isDemo: true
+      });
+    }
 
     const user = await User.findOne({
       resetPasswordToken: hashedToken,

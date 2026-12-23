@@ -106,11 +106,12 @@ async function performApiFetch(endpoint, options = {}) {
       apiCache.set(cacheKey, { timestamp: Date.now(), data });
     }
 
-    if (!res.ok && data?.success !== false) {
+    if (!res.ok) {
       data = {
         ...data,
         success: false,
-        message: 'The request could not be completed. Please try again.'
+        httpStatus: res.status,
+        message: data?.message || 'The request could not be completed. Please try again.'
       };
     }
 

@@ -27,6 +27,7 @@ export default function AuthPage() {
   const [otpDigits, setOtpDigits] = useState(['', '', '', '', '', '']);
   const [resendTimer, setResendTimer] = useState(0);
   const [devOtp, setDevOtp] = useState('');
+  const [verificationToken, setVerificationToken] = useState('');
   const otpInputRefs = [useRef(null), useRef(null), useRef(null), useRef(null), useRef(null), useRef(null)];
 
   // Password Reset State
@@ -97,6 +98,11 @@ export default function AuthPage() {
     setSuccessMsg('');
     setShowPassword(false);
     setShowConfirmPassword(false);
+    if (newMode !== 'verify_email') {
+      setDevOtp('');
+      setVerificationToken('');
+      setOtpDigits(['', '', '', '', '', '']);
+    }
   };
 
   // 1. Sign In Handler
@@ -124,13 +130,17 @@ export default function AuthPage() {
       });
 
       if (data && data.success && data.user && data.token) {
+        setDevOtp('');
+        setVerificationToken('');
         showToast(data.message || `Welcome back, ${data.user.name}!`, 'success');
         loginUser(data.user, data.token);
       } else if (data && data.unverified) {
         // Account exists but email is not verified -> prompt OTP verification
         setMaskedEmail(data.maskedEmail || email.trim());
-        if (data.devOtp) setDevOtp(data.devOtp);
-        setResendTimer(60);
+        setOtpDigits(['', '', '', '', '', '']);
+        setDevOtp(data.devOtp || '');
+        setVerificationToken(data.verificationToken || '');
+        setResendTimer(typeof data.resendCooldownSeconds === 'number' ? data.resendCooldownSeconds : 60);
         showToast('Please verify your email address to continue.', 'warning');
         setMode('verify_email');
       } else {
@@ -151,6 +161,7 @@ export default function AuthPage() {
     setEmail(roleEmail);
     setPassword(rolePassword);
     setErrorMsg('');
+    setSuccessMsg('');
     setLoading(true);
     try {
       const data = await apiFetch('/api/auth/login', {
@@ -171,6 +182,7 @@ export default function AuthPage() {
       }
     } catch (err) {
       setErrorMsg('Unable to connect to demo account.');
+      showToast('Connection error.', 'error');
     } finally {
       setLoading(false);
     }
@@ -219,9 +231,11 @@ export default function AuthPage() {
       });
 
       if (data && data.success) {
+        setEmail(cleanEmail);
         setMaskedEmail(data.maskedEmail || cleanEmail);
-        if (data.devOtp) setDevOtp(data.devOtp);
-        setResendTimer(data.resendCooldownSeconds || 60);
+        setDevOtp(data.devOtp || '');
+        setVerificationToken(data.verificationToken || '');
+        setResendTimer(typeof data.resendCooldownSeconds === 'number' ? data.resendCooldownSeconds : 60);
         setOtpDigits(['', '', '', '', '', '']);
         setSuccessMsg(data.message || `We sent a verification code to ${data.maskedEmail || cleanEmail}`);
         showToast('Verification code sent to your email!', 'success');
@@ -292,18 +306,24 @@ export default function AuthPage() {
     setLoading(true);
 
     try {
+      const payload = {
+        email: email.trim().toLowerCase(),
+        otp: enteredOtp
+      };
+      if (verificationToken) payload.verificationToken = verificationToken;
+
       const data = await apiFetch('/api/auth/verify-email', {
         method: 'POST',
-        body: JSON.stringify({
-          email: email.trim().toLowerCase(),
-          otp: enteredOtp
-        })
+        body: JSON.stringify(payload)
       });
 
       if (data && data.success && data.user && data.token) {
+        setDevOtp('');
+        setVerificationToken('');
         showToast(data.message || 'Email verified successfully! Welcome to HealthyMilk.', 'success');
         loginUser(data.user, data.token);
       } else {
+        if (data?.verificationToken) setVerificationToken(data.verificationToken);
         const msg = data?.message || 'Invalid or expired verification code.';
         setErrorMsg(msg);
         showToast(msg, 'error');
@@ -324,17 +344,21 @@ export default function AuthPage() {
     setLoading(true);
 
     try {
+      const payload = {
+        email: email.trim().toLowerCase()
+      };
+      if (verificationToken) payload.verificationToken = verificationToken;
+
       const data = await apiFetch('/api/auth/resend-verification', {
         method: 'POST',
-        body: JSON.stringify({
-          email: email.trim().toLowerCase()
-        })
+        body: JSON.stringify(payload)
       });
 
       if (data && data.success) {
         setOtpDigits(['', '', '', '', '', '']);
-        if (data.devOtp) setDevOtp(data.devOtp);
-        setResendTimer(data.resendCooldownSeconds || 60);
+        setDevOtp(data.devOtp || '');
+        if (data.verificationToken) setVerificationToken(data.verificationToken);
+        setResendTimer(typeof data.resendCooldownSeconds === 'number' ? data.resendCooldownSeconds : 60);
         setSuccessMsg(data.message || 'A new verification code has been sent to your email.');
         showToast('New verification code sent!', 'success');
         otpInputRefs[0]?.current?.focus();
@@ -345,6 +369,7 @@ export default function AuthPage() {
       }
     } catch (err) {
       setErrorMsg('Server connection error.');
+      showToast('Connection error.', 'error');
     } finally {
       setLoading(false);
     }
@@ -905,7 +930,9 @@ export default function AuthPage() {
               </label>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.5rem' }}>
                 {/* Farmer */}
-                <div
+                <button
+                  type="button"
+                  aria-pressed={selectedRole === 'farmer'}
                   onClick={() => setSelectedRole('farmer')}
                   style={{
                     padding: '0.65rem 0.5rem',
@@ -919,10 +946,12 @@ export default function AuthPage() {
                 >
                   <div style={{ fontSize: '1.25rem', marginBottom: '2px' }}>🧑‍🌾</div>
                   <div style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)' }}>Farmer</div>
-                </div>
+                </button>
 
                 {/* Consumer */}
-                <div
+                <button
+                  type="button"
+                  aria-pressed={selectedRole === 'consumer'}
                   onClick={() => setSelectedRole('consumer')}
                   style={{
                     padding: '0.65rem 0.5rem',
@@ -936,10 +965,12 @@ export default function AuthPage() {
                 >
                   <div style={{ fontSize: '1.25rem', marginBottom: '2px' }}>🥛</div>
                   <div style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)' }}>Consumer</div>
-                </div>
+                </button>
 
                 {/* Delivery Agent */}
-                <div
+                <button
+                  type="button"
+                  aria-pressed={selectedRole === 'delivery_agent'}
                   onClick={() => setSelectedRole('delivery_agent')}
                   style={{
                     padding: '0.65rem 0.5rem',
@@ -953,7 +984,7 @@ export default function AuthPage() {
                 >
                   <div style={{ fontSize: '1.25rem', marginBottom: '2px' }}>🚚</div>
                   <div style={{ fontSize: '0.78rem', fontWeight: 800, color: 'var(--text-main)' }}>Agent</div>
-                </div>
+                </button>
               </div>
             </div>
 
@@ -1090,6 +1121,11 @@ export default function AuthPage() {
                   {showConfirmPassword ? <EyeOff size={17} /> : <Eye size={17} />}
                 </button>
               </div>
+              {confirmPassword && confirmPassword !== password && (
+                <div style={{ fontSize: '0.73rem', color: 'var(--accent-rose)', fontWeight: 600, marginTop: '4px' }}>
+                  Passwords do not match
+                </div>
+              )}
             </div>
 
             {/* Submit Button */}

@@ -65,15 +65,33 @@ const verifyToken = async (req, res, next) => {
       });
     }
 
-    const { isDemoUser, getDemoUserById, getDemoUserByEmail } = require('../services/demoStore');
+    const mongoose = require('mongoose');
+    const {
+      isDemoUser,
+      getDemoUserById,
+      getDemoUserByEmail,
+      buildDemoUserFromTokenPayload
+    } = require('../services/demoStore');
     let currentUser = null;
 
-    if (isDemoUser(decoded.id) || isDemoUser(decoded.email)) {
-      currentUser = getDemoUserById(decoded.id) || getDemoUserByEmail(decoded.email);
-    } else if (require('mongoose').connection.readyState === 1) {
+    if (decoded.isDemo === true || isDemoUser(decoded.id) || isDemoUser(decoded.email)) {
+      currentUser =
+        getDemoUserById(decoded.id) ||
+        getDemoUserByEmail(decoded.email) ||
+        (decoded.isDemo === true ? buildDemoUserFromTokenPayload(decoded) : null);
+    } else if (mongoose.connection.readyState === 1) {
+      if (!mongoose.Types.ObjectId.isValid(decoded.id)) {
+        return res.status(401).json({
+          success: false,
+          message: 'Session expired or invalid token. Please log in again.'
+        });
+      }
       currentUser = await User.findById(decoded.id);
     } else {
-      currentUser = getDemoUserById(decoded.id) || getDemoUserByEmail(decoded.email);
+      return res.status(401).json({
+        success: false,
+        message: 'Session expired because the database is offline. Please sign in again or use a demo account.'
+      });
     }
 
     if (!currentUser) {

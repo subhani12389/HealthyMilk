@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { apiFetch } from '../utils/api';
+import { apiFetch, invalidateApiCache } from '../utils/api';
 
 const AuthContext = createContext();
 
@@ -61,8 +61,8 @@ export const AuthProvider = ({ children }) => {
         if (data && data.success && data.user) {
           setUser(data.user);
           localStorage.setItem('healthymilk_user', JSON.stringify(data.user));
-        } else {
-          // If server rejects token or session is invalid, clear session
+        } else if (data && (data.httpStatus === 401 || data.httpStatus === 403)) {
+          // Only clear session when server explicitly rejects the token
           logoutUser();
         }
       } catch (err) {
@@ -78,6 +78,7 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const loginUser = (userData, authToken) => {
+    invalidateApiCache();
     // Normalise role
     const normalizedRole = userData.role === 'agent' ? 'delivery_agent' : userData.role;
     const cleanUser = { ...userData, role: normalizedRole };
@@ -89,6 +90,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logoutUser = () => {
+    invalidateApiCache();
     setUser(null);
     setToken(null);
     localStorage.removeItem('healthymilk_user');
