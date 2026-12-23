@@ -230,7 +230,12 @@ export default function AuthPage() {
         })
       });
 
-      if (data && data.success) {
+      if (data && data.success && data.user && data.token) {
+        setDevOtp('');
+        setVerificationToken('');
+        showToast(data.message || `Account created! Welcome to HealthyMilk, ${data.user.name}.`, 'success');
+        loginUser(data.user, data.token);
+      } else if (data && data.success && data.requiresEmailVerification) {
         setEmail(cleanEmail);
         setMaskedEmail(data.maskedEmail || cleanEmail);
         setDevOtp(data.devOtp || '');
@@ -1145,11 +1150,11 @@ export default function AuthPage() {
             >
               {loading ? (
                 <>
-                  <Loader2 size={18} className="pulse-anim" /> Sending Code...
+                  <Loader2 size={18} className="pulse-anim" /> Creating Account...
                 </>
               ) : (
                 <>
-                  Create Account & Send Code <ArrowRight size={18} />
+                  Create Account <ArrowRight size={18} />
                 </>
               )}
             </button>

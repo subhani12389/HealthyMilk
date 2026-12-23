@@ -213,7 +213,7 @@ router.post('/register', authLimiter, async (req, res) => {
     // Offline / Cloud Demo Mode fallback (when external MongoDB is disconnected)
     if (!isDbConnected()) {
       const existingDemo = demoStore.getDemoUserByEmail(cleanEmail);
-      if (existingDemo && existingDemo.isEmailVerified) {
+      if (existingDemo) {
         return res.status(409).json({
           success: false,
           message: 'An account with this email address already exists. Please sign in.'
@@ -221,7 +221,7 @@ router.post('/register', authLimiter, async (req, res) => {
       }
 
       const passwordHash = await bcrypt.hash(password, 10);
-      const demoUser = demoStore.upsertRegisteredDemoUser({
+      let demoUser = demoStore.upsertRegisteredDemoUser({
         email: cleanEmail,
         passwordHash,
         name: displayName,
@@ -231,51 +231,30 @@ router.post('/register', authLimiter, async (req, res) => {
         address: address ? String(address).trim() : (selectedRole === 'consumer' ? '123 Green Valley, Sector 14' : ''),
         vehicleNo: vehicleNo ? String(vehicleNo).trim() : (selectedRole === 'delivery_agent' ? 'GJ-07-MK-4421' : ''),
         assignedArea: assignedArea ? String(assignedArea).trim() : (selectedRole === 'delivery_agent' ? 'Sector 14 & Green Valley' : ''),
-        isEmailVerified: false,
-        isActive: true
+        isEmailVerified: true,
+        isActive: true,
+        lastLoginAt: new Date().toISOString()
       });
 
-      const rawOtp = crypto.randomInt(100000, 1000000).toString();
-      const hashedOtp = hashString(rawOtp);
-      const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-      const resendCooldownEnd = new Date(Date.now() + 60 * 1000);
+      if (demoUser.role === 'consumer') {
+        demoUser = demoStore.initDemoConsumerSubscription(demoUser);
+      }
 
-      demoStore.saveDemoOtpChallenge(cleanEmail, {
-        userId: demoUser.id,
-        hashedOtp,
-        purpose: 'email_verification',
-        expiresAt,
-        resendCooldownEnd,
-        attempts: 0
-      });
-
-      const emailResult = await sendVerificationEmail({
-        toEmail: cleanEmail,
-        otp: rawOtp,
-        name: displayName
-      });
-
-      const verificationToken = signDemoVerificationToken(demoUser, hashedOtp, expiresAt, resendCooldownEnd, 0);
-      const displayMaskedEmail = maskEmail(cleanEmail);
+      const token = signSessionToken(demoUser, true);
+      const formattedUser = formatUserObject(demoUser);
 
       return res.status(201).json({
         success: true,
-        requiresEmailVerification: true,
-        message: `We sent a 6-digit verification code to ${displayMaskedEmail}. Please verify your email to continue.`,
-        email: cleanEmail,
-        maskedEmail: displayMaskedEmail,
-        expiresSeconds: 300,
-        resendCooldownSeconds: 60,
-        emailDelivery: emailResult.providerStatus,
-        devOtp: emailResult.devOtp || undefined,
-        verificationToken,
+        message: `Account created successfully! Welcome to HealthyMilk, ${formattedUser.name}.`,
+        user: formattedUser,
+        token,
         isDemo: true
       });
     }
 
-    // Check for existing verified user with this email
+    // Check for existing user with this email
     const existingUser = await User.findOne({ email: cleanEmail });
-    if (existingUser && existingUser.isEmailVerified) {
+    if (existingUser) {
       return res.status(409).json({
         success: false,
         message: 'An account with this email address already exists. Please sign in.'
@@ -285,80 +264,62 @@ router.post('/register', authLimiter, async (req, res) => {
     // Hash password with bcrypt (10 salt rounds)
     const passwordHash = await bcrypt.hash(password, 10);
 
-    let userDoc;
-    if (existingUser && !existingUser.isEmailVerified) {
-      // Update pending unverified account
-      existingUser.passwordHash = passwordHash;
-      existingUser.name = displayName;
-      existingUser.role = selectedRole;
-      existingUser.phoneNumber = String(phoneNumber || '').trim();
-      if (farmName) existingUser.farmName = String(farmName).trim();
-      if (address) existingUser.address = String(address).trim();
-      if (vehicleNo) existingUser.vehicleNo = String(vehicleNo).trim();
-      if (assignedArea) existingUser.assignedArea = String(assignedArea).trim();
-      await existingUser.save();
-      userDoc = existingUser;
-    } else {
-      // Create new pending unverified user record
-      userDoc = new User({
-        email: cleanEmail,
-        passwordHash,
-        name: displayName,
-        role: selectedRole,
-        phoneNumber: String(phoneNumber || '').trim(),
-        farmName: farmName ? String(farmName).trim() : (selectedRole === 'farmer' ? `${displayName}'s Dairy Farm` : ''),
-        address: address ? String(address).trim() : (selectedRole === 'consumer' ? '123 Green Valley, Sector 14' : ''),
-        vehicleNo: vehicleNo ? String(vehicleNo).trim() : (selectedRole === 'delivery_agent' ? 'GJ-07-MK-4421' : ''),
-        assignedArea: assignedArea ? String(assignedArea).trim() : (selectedRole === 'delivery_agent' ? 'Sector 14 & Green Valley' : ''),
-        isEmailVerified: false,
-        isActive: true
-      });
-      await userDoc.save();
+    // Create active user record immediately (no OTP required)
+    const userDoc = new User({
+      email: cleanEmail,
+      passwordHash,
+      name: displayName,
+      role: selectedRole,
+      phoneNumber: String(phoneNumber || '').trim(),
+      farmName: farmName ? String(farmName).trim() : (selectedRole === 'farmer' ? `${displayName}'s Dairy Farm` : ''),
+      address: address ? String(address).trim() : (selectedRole === 'consumer' ? '123 Green Valley, Sector 14' : ''),
+      vehicleNo: vehicleNo ? String(vehicleNo).trim() : (selectedRole === 'delivery_agent' ? 'GJ-07-MK-4421' : ''),
+      assignedArea: assignedArea ? String(assignedArea).trim() : (selectedRole === 'delivery_agent' ? 'Sector 14 & Green Valley' : ''),
+      isEmailVerified: true,
+      isActive: true,
+      lastLoginAt: new Date()
+    });
+    await userDoc.save();
+
+    // Auto-create initial 30-day subscription for consumer
+    if (userDoc.role === 'consumer') {
+      try {
+        const existingSub = await Subscription.findOne({ consumerId: userDoc._id.toString() });
+        if (!existingSub) {
+          const subscriptionStart = new Date();
+          const defaultDays = 30;
+          await Subscription.create({
+            subscriptionId: `SUB-${crypto.randomUUID()}`,
+            consumerId: userDoc._id.toString(),
+            planName: 'Pure Fresh A2 Cow Milk',
+            planType: 'Daily',
+            dailyLiters: 2,
+            totalDays: defaultDays,
+            daysRemaining: defaultDays,
+            status: 'Active',
+            schedule: 'Daily',
+            pricePerLiter: 65,
+            totalAmountPaid: 3900,
+            deliveryTimeSlot: '6:30 AM - 7:30 AM',
+            deliveryAddress: userDoc.address || '123 Green Valley, Sector 14',
+            startDate: subscriptionStart,
+            endDate: new Date(subscriptionStart.getTime() + defaultDays * 86400000)
+          });
+        }
+      } catch (subErr) {
+        console.warn('Consumer subscription auto-init note:', subErr.message);
+      }
     }
 
-    // Generate Cryptographically Secure 6-Digit Email OTP
-    const rawOtp = crypto.randomInt(100000, 1000000).toString();
-    const hashedOtp = hashString(rawOtp);
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
-    const resendCooldownEnd = new Date(Date.now() + 60 * 1000); // 60 seconds
-
-    // Save Email OTP Challenge
-    await EmailOtpChallenge.findOneAndUpdate(
-      { email: cleanEmail, purpose: 'email_verification' },
-      {
-        $set: {
-          email: cleanEmail,
-          userId: userDoc._id,
-          hashedOtp,
-          purpose: 'email_verification',
-          expiresAt,
-          resendCooldownEnd,
-          attempts: 0,
-          verified: false
-        }
-      },
-      { upsert: true, runValidators: true }
-    );
-
-    // Send Verification Email
-    const emailResult = await sendVerificationEmail({
-      toEmail: cleanEmail,
-      otp: rawOtp,
-      name: displayName
-    });
-
-    const displayMaskedEmail = maskEmail(cleanEmail);
+    // Issue JWT Access Token immediately
+    const token = signSessionToken(userDoc, false);
+    const formattedUser = formatUserObject(userDoc);
 
     return res.status(201).json({
       success: true,
-      requiresEmailVerification: true,
-      message: `We sent a 6-digit verification code to ${displayMaskedEmail}. Please verify your email to continue.`,
-      email: cleanEmail,
-      maskedEmail: displayMaskedEmail,
-      expiresSeconds: 300,
-      resendCooldownSeconds: 60,
-      emailDelivery: emailResult.providerStatus,
-      devOtp: emailResult.devOtp || undefined
+      message: `Account created successfully! Welcome to HealthyMilk, ${formattedUser.name}.`,
+      user: formattedUser,
+      token
     });
 
   } catch (err) {
@@ -870,48 +831,6 @@ router.post('/login', authLimiter, async (req, res) => {
         });
       }
 
-      if (demoAccount.isEmailVerified === false) {
-        let challenge = demoStore.getDemoOtpChallenge(cleanEmail);
-        let devOtp;
-        if (!challenge || Date.now() > new Date(challenge.expiresAt).getTime()) {
-          const rawOtp = crypto.randomInt(100000, 1000000).toString();
-          const hashedOtp = hashString(rawOtp);
-          const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-          const resendCooldownEnd = new Date(Date.now() + 60 * 1000);
-          challenge = demoStore.saveDemoOtpChallenge(cleanEmail, {
-            userId: demoAccount.id,
-            hashedOtp,
-            purpose: 'email_verification',
-            expiresAt,
-            resendCooldownEnd,
-            attempts: 0
-          });
-          const emailResult = await sendVerificationEmail({
-            toEmail: cleanEmail,
-            otp: rawOtp,
-            name: demoAccount.name
-          });
-          devOtp = emailResult.devOtp;
-        }
-        const verificationToken = signDemoVerificationToken(
-          demoAccount,
-          challenge.hashedOtp,
-          challenge.expiresAt,
-          challenge.resendCooldownEnd,
-          challenge.attempts || 0
-        );
-        return res.status(403).json({
-          success: false,
-          unverified: true,
-          email: demoAccount.email,
-          maskedEmail: maskEmail(demoAccount.email),
-          verificationToken,
-          devOtp,
-          resendCooldownSeconds: Math.max(0, Math.ceil((new Date(challenge.resendCooldownEnd).getTime() - Date.now()) / 1000)),
-          message: 'Your email address is not verified yet. Please enter the verification code sent to your email.'
-        });
-      }
-
       if (demoAccount.isActive === false) {
         return res.status(403).json({
           success: false,
@@ -921,6 +840,7 @@ router.post('/login', authLimiter, async (req, res) => {
 
       const updatedUser = demoStore.upsertRegisteredDemoUser({
         ...demoAccount,
+        isEmailVerified: true,
         lastLoginAt: new Date().toISOString()
       });
       const token = signSessionToken(updatedUser, true);
@@ -954,23 +874,17 @@ router.post('/login', authLimiter, async (req, res) => {
       });
     }
 
-    // Check if account email is verified
-    if (user.isEmailVerified === false) {
-      return res.status(403).json({
-        success: false,
-        unverified: true,
-        email: user.email,
-        maskedEmail: maskEmail(user.email),
-        message: 'Your email address is not verified yet. Please enter the verification code sent to your email.'
-      });
-    }
-
     // Check if account is active
     if (user.isActive === false) {
       return res.status(403).json({
         success: false,
         message: 'Your account has been deactivated. Please contact support.'
       });
+    }
+
+    // Ensure legacy accounts created before removing OTP can log in cleanly
+    if (user.isEmailVerified === false) {
+      user.isEmailVerified = true;
     }
 
     // Update last login timestamp

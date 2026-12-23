@@ -261,7 +261,7 @@ async function runAudit() {
     });
     assert('Reject admin self-registration (HTTP 400)', adminSelfReg.status === 400);
 
-    // 2.2 Register Farmer Account (Pending Email Verification)
+    // 2.2 Register Farmer Account (Direct Email + Password Registration)
     const farmerEmail = 'farmer@healthymilk.test';
     const farmerPassword = 'DairyFarmer@2026';
     const createFarmer = await request('POST', '/api/auth/register', {
@@ -271,73 +271,29 @@ async function runAudit() {
       role: 'farmer',
       farmName: 'Green Valley Organic Dairy'
     });
-    assert('Register new Farmer account initiates Email OTP verification (HTTP 201)',
-      createFarmer.status === 201 && createFarmer.data.requiresEmailVerification && createFarmer.data.maskedEmail);
-    assert('Registration response masks user email appropriately',
-      Boolean(createFarmer.data?.maskedEmail?.includes('***@')));
+    assert('Register new Farmer account activates immediately and issues JWT (HTTP 201)',
+      createFarmer.status === 201 && createFarmer.data.success && Boolean(createFarmer.data.token));
+    assert('Registered farmer user object contains proper role and verified flag',
+      createFarmer.data.user?.role === 'farmer' && createFarmer.data.user?.isEmailVerified === true);
 
-    const unverifiedFarmerDoc = await User.findOne({ email: farmerEmail });
-    assert('Farmer account is saved in MongoDB with isEmailVerified = false',
-      Boolean(unverifiedFarmerDoc) && unverifiedFarmerDoc.isEmailVerified === false);
+    const savedFarmerDoc = await User.findOne({ email: farmerEmail });
+    assert('Farmer account is saved in MongoDB with isEmailVerified = true',
+      Boolean(savedFarmerDoc) && savedFarmerDoc.isEmailVerified === true);
 
-    // 2.3 Unverified Account Login Protection
-    const unverifiedLogin = await request('POST', '/api/auth/login', {
-      email: farmerEmail,
-      password: farmerPassword
-    });
-    assert('Block unverified account login with HTTP 403 and unverified flag',
-      unverifiedLogin.status === 403 && unverifiedLogin.data.unverified === true);
-
-    // 2.4 Email OTP Verification Edge Cases & Completion
-    const invalidOtpFormat = await request('POST', '/api/auth/verify-email', {
-      email: farmerEmail,
-      otp: '12'
-    });
-    assert('Reject malformed OTP input during email verification (HTTP 400)', invalidOtpFormat.status === 400);
-
-    const wrongOtpVerify = await request('POST', '/api/auth/verify-email', {
-      email: farmerEmail,
-      otp: '000000'
-    });
-    assert('Reject incorrect 6-digit OTP during email verification (HTTP 400)', wrongOtpVerify.status === 400);
-
-    const cooldownResend = await request('POST', '/api/auth/resend-verification', {
-      email: farmerEmail
-    });
-    assert('Enforce 60-second cooldown on OTP resend requests (HTTP 429)', cooldownResend.status === 429);
-
-    const farmerOtpData = testDeliveredEmails.get(farmerEmail.toLowerCase());
-    assert('Email delivery service queued 6-digit OTP for farmer', Boolean(farmerOtpData?.otp));
-
-    const farmerVerify = await request('POST', '/api/auth/verify-email', {
-      email: farmerEmail,
-      otp: farmerOtpData.otp
-    });
-    assert('Verify email with valid 6-digit OTP activates account and issues JWT (HTTP 200)',
-      farmerVerify.status === 200 && farmerVerify.data.success && Boolean(farmerVerify.data.token));
-    assert('Verified farmer user object contains proper role',
-      farmerVerify.data.user?.role === 'farmer' && farmerVerify.data.user?.isEmailVerified === true);
-
-    const farmerToken = farmerVerify.data.token;
-    const farmerId = farmerVerify.data.user.id;
+    const farmerToken = createFarmer.data.token;
+    const farmerId = createFarmer.data.user.id;
     authToken = farmerToken;
 
-    const replayVerify = await request('POST', '/api/auth/verify-email', {
-      email: farmerEmail,
-      otp: farmerOtpData.otp
-    });
-    assert('Prevent OTP replay attack: already claimed OTP is rejected (HTTP 400)', replayVerify.status === 400);
-
-    // 2.5 Duplicate Email Registration
+    // 2.3 Duplicate Email Registration
     const duplicateEmailReg = await request('POST', '/api/auth/register', {
       email: farmerEmail,
       password: 'AnotherPassword123',
       fullName: 'Duplicate User',
       role: 'consumer'
     });
-    assert('Reject duplicate email registration for verified account with 409 Conflict', duplicateEmailReg.status === 409);
+    assert('Reject duplicate email registration for existing account with 409 Conflict', duplicateEmailReg.status === 409);
 
-    // 2.6 Register & Verify Delivery Agent Account
+    // 2.4 Register Delivery Agent Account
     const agentEmail = 'agent@healthymilk.test';
     const agentPassword = 'AgentSecure@2026';
     const createAgent = await request('POST', '/api/auth/register', {
@@ -348,18 +304,12 @@ async function runAudit() {
       vehicleNo: 'GJ-07-MK-4421',
       assignedArea: 'Sector 14 & Green Valley'
     });
-    assert('Register Delivery Agent account initiates verification (HTTP 201)', createAgent.status === 201);
-    const agentOtpData = testDeliveredEmails.get(agentEmail.toLowerCase());
-    const agentVerify = await request('POST', '/api/auth/verify-email', {
-      email: agentEmail,
-      otp: agentOtpData.otp
-    });
-    assert('Verify Delivery Agent email successfully (HTTP 200)',
-      agentVerify.status === 200 && agentVerify.data.user.role === 'delivery_agent');
-    const agentToken = agentVerify.data.token;
-    const agentId = agentVerify.data.user.id;
+    assert('Register Delivery Agent account activates immediately (HTTP 201)',
+      createAgent.status === 201 && createAgent.data.user?.role === 'delivery_agent' && Boolean(createAgent.data.token));
+    const agentToken = createAgent.data.token;
+    const agentId = createAgent.data.user.id;
 
-    // 2.7 Register & Verify Consumer Account
+    // 2.5 Register Consumer Account
     const consumerEmail = 'consumer@healthymilk.test';
     const consumerPassword = 'ConsumerMilk@2026';
     const createConsumer = await request('POST', '/api/auth/register', {
@@ -368,17 +318,11 @@ async function runAudit() {
       fullName: 'Ananya Sharma',
       role: 'consumer'
     });
-    assert('Register Consumer account initiates verification (HTTP 201)', createConsumer.status === 201);
-    const consumerOtpData = testDeliveredEmails.get(consumerEmail.toLowerCase());
-    const consumerVerify = await request('POST', '/api/auth/verify-email', {
-      email: consumerEmail,
-      otp: consumerOtpData.otp
-    });
-    assert('Verify Consumer email successfully (HTTP 200)',
-      consumerVerify.status === 200 && consumerVerify.data.user.role === 'consumer');
-    const consumerToken = consumerVerify.data.token;
-    const consumerId = consumerVerify.data.user.id;
-    assert('New verified consumer has a persisted initial 30-day active subscription',
+    assert('Register Consumer account activates immediately (HTTP 201)',
+      createConsumer.status === 201 && createConsumer.data.user?.role === 'consumer' && Boolean(createConsumer.data.token));
+    const consumerToken = createConsumer.data.token;
+    const consumerId = createConsumer.data.user.id;
+    assert('New registered consumer has a persisted initial 30-day active subscription',
       Boolean(await Subscription.findOne({ consumerId, status: 'Active' })));
 
     // 2.8 Login Flow & Credential Validation
